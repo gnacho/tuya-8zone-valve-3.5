@@ -106,6 +106,10 @@ python3 examples/sprinkler_3.5.py
   cloudcutter. This repo does NOT include real keys.
 - Tested with an 8-zone sprinkler (3.5) and a car charger (3.4); no regression
   on 3.4 (CTR).
+- **Device SoC:** this specific 8-zone controller is a **Beken BK7231N (Tuya CBU)
+  module, not an ESP32**. Fully-local flashing (if you ever want it) would use
+  **OpenBeken** via `ltchiptool`, not ESPHome/esptool. The 3.5 protocol patch
+  above is SoC-agnostic and works regardless of the chip.
 
 ## Safety automation (optional)
 

@@ -107,7 +107,11 @@ python3 examples/sprinkler_3.5.py
 - El `local_key` se obtiene via Tuya IoT Cloud API (client_id/secret) o
   cloudcutter. Este repo NO incluye claves reales.
 - Probado con un irrigador 8 zonas (3.5) y un cargador (3.4); sin regresion en
-  3.4 (CTR).
+   3.4 (CTR).
+- **SoC del dispositivo:** este controlador de 8 zonas concreto lleva un modulo
+   **Beken BK7231N (Tuya CBU), NO un ESP32**. Si algun dia quisieras flasheo 100%
+   local, la via es **OpenBeken** con `ltchiptool`, no ESPHome/esptool. El parche
+   de protocolo 3.5 de arriba es agnostic al SoC y funciona sea cual sea el chip.
 
 ## Automatizacion de seguridad (opcional)
 
