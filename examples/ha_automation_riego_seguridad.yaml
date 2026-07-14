@@ -1,0 +1,65 @@
+# Automatizacion de seguridad: al arrancar HA, si el riego esta en marcha, lo apaga.
+# Evita riego no deseado tras un reinicio de Home Assistant.
+#
+# Ajusta los entity_id a tu instalacion de localtuya (estos son los del
+# irrigador de 8 zonas + los interruptores maestros de ejemplo).
+# Anade este contenido a automations.yaml y recarga automatizaciones
+# (o reinicia HA; la automation se evalua en cada arranque).
+
+- id: riego_seguridad_arranque
+  alias: "Apagar riego si arranca HA con riego en marcha"
+  description: >-
+    Seguridad: si Home Assistant reinicia y algun riego (maestros o las 8 zonas
+    del irrigador) esta encendido, lo apaga para evitar riego no deseado.
+  mode: single
+  trigger:
+    - platform: homeassistant
+      event: start
+  condition:
+    - condition: or
+      conditions:
+        - condition: state
+          entity_id: switch.riego1
+          state: "on"
+        - condition: state
+          entity_id: switch.riego2
+          state: "on"
+        - condition: state
+          entity_id: switch.riego_8_zonas_riego_zona_1
+          state: "on"
+        - condition: state
+          entity_id: switch.riego_8_zonas_riego_zona_2
+          state: "on"
+        - condition: state
+          entity_id: switch.riego_8_zonas_riego_zona_3
+          state: "on"
+        - condition: state
+          entity_id: switch.riego_8_zonas_riego_zona_4
+          state: "on"
+        - condition: state
+          entity_id: switch.riego_8_zonas_riego_zona_5
+          state: "on"
+        - condition: state
+          entity_id: switch.riego_8_zonas_riego_zona_6
+          state: "on"
+        - condition: state
+          entity_id: switch.riego_8_zonas_riego_zona_7
+          state: "on"
+        - condition: state
+          entity_id: switch.riego_8_zonas_riego_zona_8
+          state: "on"
+  action:
+    - delay: "00:00:10"
+    - service: switch.turn_off
+      target:
+        entity_id:
+          - switch.riego1
+          - switch.riego2
+          - switch.riego_8_zonas_riego_zona_1
+          - switch.riego_8_zonas_riego_zona_2
+          - switch.riego_8_zonas_riego_zona_3
+          - switch.riego_8_zonas_riego_zona_4
+          - switch.riego_8_zonas_riego_zona_5
+          - switch.riego_8_zonas_riego_zona_6
+          - switch.riego_8_zonas_riego_zona_7
+          - switch.riego_8_zonas_riego_zona_8

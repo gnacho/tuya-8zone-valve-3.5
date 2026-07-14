@@ -1,0 +1,436 @@
+--- a/custom_components/localtuya/pytuya/__init__.py
++++ b/custom_components/localtuya/pytuya/__init__.py
+@@ -43,6 +43,7 @@
+ import logging
+ import struct
+ import time
++import os
+ import weakref
+ from abc import ABC, abstractmethod
+ from collections import namedtuple
+@@ -138,19 +139,27 @@
+ PROTOCOL_VERSION_BYTES_31 = b"3.1"
+ PROTOCOL_VERSION_BYTES_33 = b"3.3"
+ PROTOCOL_VERSION_BYTES_34 = b"3.4"
++PROTOCOL_VERSION_BYTES_35 = b"3.5"
+ 
+ PROTOCOL_3x_HEADER = 12 * b"\x00"
+ PROTOCOL_33_HEADER = PROTOCOL_VERSION_BYTES_33 + PROTOCOL_3x_HEADER
+ PROTOCOL_34_HEADER = PROTOCOL_VERSION_BYTES_34 + PROTOCOL_3x_HEADER
++PROTOCOL_35_HEADER = PROTOCOL_VERSION_BYTES_35 + PROTOCOL_3x_HEADER
+ MESSAGE_HEADER_FMT = ">4I"  # 4*uint32: prefix, seqno, cmd, length [, retcode]
+ MESSAGE_RECV_HEADER_FMT = ">5I"  # 4*uint32: prefix, seqno, cmd, length, retcode
+ MESSAGE_RETCODE_FMT = ">I"  # retcode for received messages
+ MESSAGE_END_FMT = ">2I"  # 2*uint32: crc, suffix
+ MESSAGE_END_FMT_HMAC = ">32sI"  # 32s:hmac, uint32:suffix
++MESSAGE_HEADER_FMT_6699 = ">IHIII"  # prefix uint16, unknown uint16, seqno, cmd, length
++MESSAGE_END_FMT_6699 = ">16sI"  # 16s:GCM tag, uint32:suffix
+ PREFIX_VALUE = 0x000055AA
+ PREFIX_BIN = b"\x00\x00U\xaa"
+ SUFFIX_VALUE = 0x0000AA55
+ SUFFIX_BIN = b"\x00\x00\xaaU"
++PREFIX_6699_VALUE = 0x00006699
++PREFIX_6699_BIN = b"\x00\x00\x66\x99"
++SUFFIX_6699_VALUE = 0x00009966
++SUFFIX_6699_BIN = b"\x00\x00\x99\x66"
+ NO_PROTOCOL_HEADER_CMDS = [
+     DP_QUERY,
+     DP_QUERY_NEW,
+@@ -263,8 +272,23 @@
+         return self._logger.exception(msg, *args)
+ 
+ 
+-def pack_message(msg, hmac_key=None):
++def pack_message(msg, hmac_key=None, prefix_value=PREFIX_VALUE):
+     """Pack a TuyaMessage into bytes."""
++    if prefix_value == PREFIX_6699_VALUE:
++        if not hmac_key:
++            raise TypeError("key must be provided to pack 6699-format messages")
++        header_fmt = MESSAGE_HEADER_FMT_6699
++        end_fmt = MESSAGE_END_FMT_6699
++        # length field = iv(12) + ciphertext + tag(16); suffix handled separately
++        msg_len = len(msg.payload) + (struct.calcsize(end_fmt) - 4) + 12
++        header_data = (prefix_value, 0, msg.seqno, msg.cmd, msg_len)
++        data = struct.pack(header_fmt, *header_data)
++        cipher = AESCipher(hmac_key)
++        # GCM additional authenticated data = header bytes after the 2-byte prefix
++        data2 = cipher.encrypt_gcm(msg.payload, iv=True, header=data[4:])
++        data += data2 + SUFFIX_6699_BIN
++        return data
++
+     end_fmt = MESSAGE_END_FMT_HMAC if hmac_key else MESSAGE_END_FMT
+     # Create full message excluding CRC and suffix
+     buffer = (
+@@ -288,6 +312,37 @@
+ 
+ def unpack_message(data, hmac_key=None, header=None, no_retcode=False, logger=None):
+     """Unpack bytes into a TuyaMessage."""
++    if header is None:
++        header = parse_header(data)
++
++    if header.prefix == PREFIX_6699_VALUE:
++        if not hmac_key:
++            raise TypeError("key must be provided to unpack 6699-format messages")
++        header_len = struct.calcsize(MESSAGE_HEADER_FMT_6699)
++        end_len = struct.calcsize(MESSAGE_END_FMT_6699)
++        msg_len = header_len + header.length + len(SUFFIX_6699_BIN)
++        if len(data) < msg_len:
++            logger.debug(
++                "unpack_message(6699): not enough data to unpack payload! need %d but only have %d",
++                msg_len,
++                len(data),
++            )
++            raise DecodeError("Not enough data to unpack payload")
++        # Frame layout: header(16) + iv(12) + ciphertext + tag(16) + suffix(4)
++        # header.length == 12 + len(ciphertext) + 16  ->  len(ciphertext) = length - 28
++        iv = data[header_len : header_len + 12]
++        ciphertext = data[header_len + 12 : header_len + header.length - 16]
++        tag = data[header_len + header.length - 16 : header_len + header.length]
++        cipher = AESCipher(hmac_key)
++        # GCM additional authenticated data = header bytes after the 2-byte prefix
++        payload = cipher.decrypt_gcm(
++            ciphertext, iv, tag=tag, header=data[4:header_len]
++        )
++        # 0x6699 frames carry a 4-byte return code at the start of the payload
++        if len(payload) >= 4:
++            payload = payload[4:]
++        return TuyaMessage(header.seqno, header.cmd, 0, payload, tag, True)
++
+     end_fmt = MESSAGE_END_FMT_HMAC if hmac_key else MESSAGE_END_FMT
+     # 4-word header plus return code
+     header_len = struct.calcsize(MESSAGE_HEADER_FMT)
+@@ -352,18 +407,30 @@
+ 
+ def parse_header(data):
+     """Unpack bytes into a TuyaHeader."""
+-    header_len = struct.calcsize(MESSAGE_HEADER_FMT)
++    if data[:4] == PREFIX_6699_BIN:
++        fmt = MESSAGE_HEADER_FMT_6699
++    else:
++        fmt = MESSAGE_HEADER_FMT
++    header_len = struct.calcsize(fmt)
+ 
+     if len(data) < header_len:
+         raise DecodeError("Not enough data to unpack header")
+ 
+-    prefix, seqno, cmd, payload_len = struct.unpack(
+-        MESSAGE_HEADER_FMT, data[:header_len]
+-    )
++    unpacked = struct.unpack(fmt, data[:header_len])
++    prefix = unpacked[0]
+ 
+-    if prefix != PREFIX_VALUE:
++    if prefix == PREFIX_VALUE:
++        prefix, seqno, cmd, payload_len = unpacked
++        total_length = payload_len + header_len
++    elif prefix == PREFIX_6699_VALUE:
++        prefix, unknown, seqno, cmd, payload_len = unpacked
++        total_length = payload_len + header_len + len(SUFFIX_6699_BIN)
++    else:
+         # self.debug('Header prefix wrong! %08X != %08X', prefix, PREFIX_VALUE)
+-        raise DecodeError("Header prefix wrong! %08X != %08X" % (prefix, PREFIX_VALUE))
++        raise DecodeError(
++            "Header prefix wrong! %08X != %08X or %08X"
++            % (prefix, PREFIX_VALUE, PREFIX_6699_VALUE)
++        )
+ 
+     # sanity check. currently the max payload length is somewhere around 300 bytes
+     if payload_len > 1000:
+@@ -381,6 +448,7 @@
+     def __init__(self, key):
+         """Initialize a new AESCipher."""
+         self.block_size = 16
++        self.key = key
+         self.cipher = Cipher(algorithms.AES(key), modes.ECB(), default_backend())
+ 
+     def encrypt(self, raw, use_base64=True, pad=True):
+@@ -408,6 +476,44 @@
+     def _unpad(data):
+         return data[: -ord(data[len(data) - 1 :])]
+ 
++    def encrypt_gcm(self, raw, iv=None, header=None):
++        """Encrypt using AES-GCM (protocol 3.5 / 0x6699 frames).
++
++        Returns iv(12) + ciphertext + tag(16).
++        """
++        if iv is None or iv is True:
++            iv = os.urandom(12)
++        encryptor = Cipher(
++            algorithms.AES(self.key), modes.GCM(iv), default_backend()
++        ).encryptor()
++        if header:
++            encryptor.authenticate_additional_data(header)
++        crypted_text = encryptor.update(raw) + encryptor.finalize()
++        return iv + crypted_text + encryptor.tag
++
++    def decrypt_gcm(self, enc, iv, tag=None, header=None):
++        """Decrypt using AES-GCM (protocol 3.5 / 0x6699 frames).
++
++        iv may be the 12 raw bytes, or True to take iv from enc[:12].
++        """
++        if iv is True:
++            iv = enc[:12]
++            enc = enc[12:]
++        if tag is None:
++            # CTR fallback (only used for session-key negotiation without tag)
++            decryptor = Cipher(
++                algorithms.AES(self.key),
++                modes.CTR(iv + b"\x00\x00\x00\x02"),
++                default_backend(),
++            ).decryptor()
++            return decryptor.update(enc) + decryptor.finalize()
++        decryptor = Cipher(
++            algorithms.AES(self.key), modes.GCM(iv, tag), default_backend()
++        ).decryptor()
++        if header:
++            decryptor.authenticate_additional_data(header)
++        return decryptor.update(enc) + decryptor.finalize()
++
+ 
+ class MessageDispatcher(ContextualLogger):
+     """Buffer and dispatcher for Tuya messages."""
+@@ -424,6 +530,7 @@
+         super().__init__()
+         self.buffer = b""
+         self.listeners = {}
++        self.cmd_listeners = {}
+         self.listener = listener
+         self.version = protocol_version
+         self.local_key = local_key
+@@ -439,23 +546,30 @@
+             if isinstance(sem, asyncio.Semaphore):
+                 sem.release()
+ 
+-    async def wait_for(self, seqno, cmd, timeout=5):
+-        """Wait for response to a sequence number to be received and return it."""
+-        if seqno in self.listeners:
+-            raise Exception(f"listener exists for {seqno}")
++    async def wait_for(self, seqno, cmd, timeout=5, by_cmd=False):
++        """Wait for response to a sequence number (or command, for 3.5) to be received and return it."""
++        listeners = self.cmd_listeners if by_cmd else self.listeners
++        key = cmd if by_cmd else seqno
++        if key in listeners:
++            raise Exception(f"listener exists for {key}")
+ 
+-        self.debug("Command %d waiting for seq. number %d", cmd, seqno)
+-        self.listeners[seqno] = asyncio.Semaphore(0)
++        self.debug(
++            "Command %d waiting for %s %d", cmd, "cmd" if by_cmd else "seq. number", key
++        )
++        listeners[key] = asyncio.Semaphore(0)
+         try:
+-            await asyncio.wait_for(self.listeners[seqno].acquire(), timeout=timeout)
++            await asyncio.wait_for(listeners[key].acquire(), timeout=timeout)
+         except asyncio.TimeoutError:
+             self.debug(
+-                "Command %d timed out waiting for sequence number %d", cmd, seqno
++                "Command %d timed out waiting for %s %d",
++                cmd,
++                "cmd" if by_cmd else "seq. number",
++                key,
+             )
+-            del self.listeners[seqno]
++            del listeners[key]
+             raise
+ 
+-        return self.listeners.pop(seqno)
++        return listeners.pop(key)
+ 
+     def add_data(self, data):
+         """Add new data to the buffer and try to parse messages."""
+@@ -463,6 +577,24 @@
+         header_len = struct.calcsize(MESSAGE_RECV_HEADER_FMT)
+ 
+         while self.buffer:
++            # Protocol 3.5 (0x6699) GCM frames
++            if self.buffer[:4] == PREFIX_6699_BIN:
++                hlen = struct.calcsize(MESSAGE_HEADER_FMT_6699)
++                if len(self.buffer) < hlen:
++                    break
++                header = parse_header(self.buffer)
++                total_len = hlen + header.length + len(SUFFIX_6699_BIN)
++                if len(self.buffer) < total_len:
++                    break
++                hmac_key = self.local_key if self.version in (3.4, 3.5) else None
++                msg = unpack_message(
++                    self.buffer, header=header, hmac_key=hmac_key, logger=self
++                )
++                self.buffer = self.buffer[total_len:]
++                self._dispatch(msg)
++                continue
++
++            # 0x55AA frames (protocols 3.1 - 3.4)
+             # Check if enough data for measage header
+             if len(self.buffer) < header_len:
+                 break
+@@ -486,6 +618,15 @@
+                 sem.release()
+             else:
+                 self.debug("Got additional message without request - skipping: %s", sem)
++            return
++        # v3.5 devices reply with a global incrementing seqno (not the sent one),
++        # so match the response by command instead.
++        if msg.cmd in self.cmd_listeners:
++            sem = self.cmd_listeners[msg.cmd]
++            if isinstance(sem, asyncio.Semaphore):
++                self.cmd_listeners[msg.cmd] = msg
++                sem.release()
++            return
+         elif msg.cmd == HEART_BEAT:
+             self.debug("Got heartbeat response")
+             if self.HEARTBEAT_SEQNO in self.listeners:
+@@ -588,7 +729,7 @@
+         self.on_connected = on_connected
+         self.heartbeater = None
+         self.dps_cache = {}
+-        self.local_nonce = b"0123456789abcdef"  # not-so-random random key
++        self.local_nonce = os.urandom(16)  # fresh random client nonce
+         self.remote_nonce = b""
+ 
+     def set_version(self, protocol_version):
+@@ -599,7 +740,7 @@
+         if protocol_version == 3.2:  # 3.2 behaves like 3.3 with type_0d
+             # self.version = 3.3
+             self.dev_type = "type_0d"
+-        elif protocol_version == 3.4:
++        elif protocol_version in (3.4, 3.5):
+             self.dev_type = "v3.4"
+ 
+     def error_json(self, number=None, payload=None):
+@@ -742,8 +883,8 @@
+ 
+     async def exchange(self, command, dps=None):
+         """Send and receive a message, returning response from device."""
+-        if self.version == 3.4 and self.real_local_key == self.local_key:
+-            self.debug("3.4 device: negotiating a new session key")
++        if self.version in (3.4, 3.5) and self.real_local_key == self.local_key:
++            self.debug("device: negotiating a new session key")
+             await self._negotiate_session_key()
+ 
+         self.debug(
+@@ -766,7 +907,11 @@
+ 
+         enc_payload = self._encode_message(payload)
+         self.transport.write(enc_payload)
+-        msg = await self.dispatcher.wait_for(seqno, payload.cmd)
++        if self.version == 3.5:
++            # 3.5 devices answer with a global seqno, so wait by command
++            msg = await self.dispatcher.wait_for(seqno, payload.cmd, by_cmd=True)
++        else:
++            msg = await self.dispatcher.wait_for(seqno, payload.cmd)
+         if msg is None:
+             self.debug("Wait was aborted for seqno %d", seqno)
+             return None
+@@ -882,6 +1027,33 @@
+     def _decode_payload(self, payload):
+         cipher = AESCipher(self.local_key)
+ 
++        if self.version == 3.5:
++            # payload is already GCM-decrypted inside unpack_message()
++            if payload.startswith(self.version_bytes):
++                payload = payload[len(self.version_header) :]
++            elif payload.startswith(PROTOCOL_VERSION_BYTES_31):
++                payload = payload[len(PROTOCOL_VERSION_BYTES_31) :]
++            if not isinstance(payload, str):
++                try:
++                    payload = payload.decode()
++                except Exception as ex:
++                    self.debug("payload was not string type and decoding failed")
++                    raise DecodeError("payload was not a string: %s" % ex)
++            self.debug("Deciphered data = %r", payload)
++            try:
++                json_payload = json.loads(payload)
++            except Exception as ex:
++                raise DecodeError(
++                    "could not decrypt data: wrong local_key? (exception: %s)" % ex
++                )
++            if (
++                "dps" not in json_payload
++                and "data" in json_payload
++                and "dps" in json_payload["data"]
++            ):
++                json_payload["dps"] = json_payload["data"]["dps"]
++            return json_payload
++
+         if self.version == 3.4:
+             # 3.4 devices encrypt the version header in addition to the payload
+             try:
+@@ -985,18 +1157,21 @@
+             return False
+ 
+         payload = rkey.payload
+-        try:
+-            # self.debug("decrypting %r using %r", payload, self.real_local_key)
+-            cipher = AESCipher(self.real_local_key)
+-            payload = cipher.decrypt(payload, False, decode_text=False)
+-        except Exception as ex:
+-            self.debug(
+-                "session key step 2 decrypt failed, payload=%r with len:%d (%s)",
+-                payload,
+-                len(payload),
+-                ex,
+-            )
+-            return False
++        if self.version == 3.4:
++            # 3.4 negotiation responses are AES-ECB encrypted; 3.5 ones are
++            # already GCM-decrypted in unpack_message()
++            try:
++                # self.debug("decrypting %r using %r", payload, self.real_local_key)
++                cipher = AESCipher(self.real_local_key)
++                payload = cipher.decrypt(payload, False, decode_text=False)
++            except Exception as ex:
++                self.debug(
++                    "session key step 2 decrypt failed, payload=%r with len:%d (%s)",
++                    payload,
++                    len(payload),
++                    ex,
++                )
++                return False
+ 
+         self.debug("decrypted session key negotiation step 2: payload=%r", payload)
+ 
+@@ -1024,9 +1199,16 @@
+         # self.debug("Session nonce XOR'd: %r" % self.local_key)
+ 
+         cipher = AESCipher(self.real_local_key)
+-        self.local_key = self.dispatcher.local_key = cipher.encrypt(
+-            self.local_key, False, pad=False
+-        )
++        if self.version == 3.5:
++            # 3.5 session key is the GCM-encrypted (no padding) XOR'd nonce;
++            # encrypt_gcm() returns iv(12) + ciphertext(16) + tag(16), so the
++            # session key is bytes [12:28] (the 16-byte ciphertext).
++            iv = self.local_nonce[:12]
++            enc = cipher.encrypt_gcm(self.local_key, iv=iv)
++            self.local_key = enc[12:28]
++        else:
++            self.local_key = cipher.encrypt(self.local_key, False, pad=False)
++        self.dispatcher.local_key = self.local_key
+         self.debug("Session key negotiate success! session key: %r", self.local_key)
+         return True
+ 
+@@ -1042,6 +1224,14 @@
+                 payload = self.version_header + payload
+             self.debug("final payload for cmd %r: %r", msg.cmd, payload)
+             payload = self.cipher.encrypt(payload, False)
++        elif self.version == 3.5:
++            hmac_key = self.local_key
++            # 3.5 uses AES-GCM (0x6699); the payload is encrypted inside
++            # pack_message(). The 3.x version header is still prepended to the
++            # plaintext (except for negotiation commands).
++            if msg.cmd not in NO_PROTOCOL_HEADER_CMDS:
++                payload = self.version_header + payload
++            self.cipher = None
+         elif self.version >= 3.2:
+             # expect to connect and then disconnect to set new
+             payload = self.cipher.encrypt(payload, False)
+@@ -1072,7 +1262,8 @@
+         self.cipher = None
+         msg = TuyaMessage(self.seqno, msg.cmd, 0, payload, 0, True)
+         self.seqno += 1  # increase message sequence number
+-        buffer = pack_message(msg, hmac_key=hmac_key)
++        prefix_value = PREFIX_6699_VALUE if self.version == 3.5 else PREFIX_VALUE
++        buffer = pack_message(msg, hmac_key=hmac_key, prefix_value=prefix_value)
+         # self.debug("payload encrypted with key %r => %r", self.local_key, binascii.hexlify(buffer))
+         return buffer
+ 
