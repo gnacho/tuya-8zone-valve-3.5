@@ -1,114 +1,114 @@
-# localtuya 3.5 (GCM / 0x6699) — soporte de protocolo para dispositivos Tuya nuevos
+# localtuya 3.5 (GCM / 0x6699) — protocol support for newer Tuya devices
 
-Parche para **localtuya** (integracion de Home Assistant) que anade soporte al
-protocolo **3.5** de Tuya, usado por dispositivos recientes con cifrado **GCM**
-(en lugar del CTR de las versiones 3.1-3.4). Sin este parche, los dispositivos
-3.5 solo funcionan en la nube y localtuya falla al negociar la clave de sesion.
+Patch for **localtuya** (Home Assistant integration) adding support for the
+Tuya **3.5** protocol, used by recent devices with **GCM** encryption (instead
+of the CTR used in 3.1–3.4). Without this patch, 3.5 devices only work via the
+cloud and localtuya fails to negotiate the session key.
 
-> Basado en `localtuya` 5.2.3 (`github.com/rospogrigio/localtuya`). Respeta su
-> licencia; este parche es aportacion a ese proyecto (ver `LICENSE` original).
+> Based on `localtuya` 5.2.3 (`github.com/rospogrigio/localtuya`). Respect its
+> license; this patch is a contribution to that project (see the original `LICENSE`).
 
-## Que hace
+## What it does
 
-Permite controlar **en local** (LAN, sin nube) dispositivos Tuya 3.5, p.ej.
-irrigadores de 8 zonas, sensores, etc. Las 8 zonas del irrigador de prueba se
-conmutan de forma 100% local tras aplicar el parche.
+Lets you control Tuya 3.5 devices **locally** (LAN, no cloud), e.g. 8-zone
+sprinklers, sensors, etc. The 8 zones of the test sprinkler toggle 100% locally
+once the patch is applied.
 
-## Dispositivo de prueba
+## Tested device
 
-El parche es **generico** para cualquier dispositivo Tuya 3.5 (cifrado GCM), pero
-se ha validado concreto con:
+The patch is **generic** for any Tuya 3.5 device (GCM encryption), but it has
+been specifically validated with:
 
-- **Modelo**: `TY-W-8L-AC-DZAK` (Tuya "8-Zone Smart Valve Controller" / irrigador
-  de 8 zonas, fabricante Tuya / OEM white-label)
+- **Model**: `TY-W-8L-AC-DZAK` (Tuya "8-Zone Smart Valve Controller" / 8-zone
+  sprinkler, manufacturer Tuya / OEM white-label)
 - **device_id**: `bf3e2000f86ec9be65m3oa`
-- **Protocolo**: 3.5
+- **Protocol**: 3.5
 
-## El problema
+## The problem
 
-localtuya 5.2.3 solo entiende hasta el protocolo 3.4 (CRC + CTR). Los equipos
-3.5:
+localtuya 5.2.3 only understands up to protocol 3.4 (CRC + CTR). 3.5 devices:
 
-- usan el comando `0x6699` para la negociacion de clave de sesion (vs `0x0003`),
-- derivan la clave de sesion con **GCM** sobre el XOR de nonces (no CTR),
-- anaden una **cabecera de version** (`b"3.5"` + 12 bytes `0x00`) delante del
-  payload cifrado en los frames `0x6699` y en las peticiones de datos.
+- use command `0x6699` for session-key negotiation (vs `0x0003`),
+- derive the session key with **GCM** over the XOR of nonces (not CTR),
+- prepend a **version header** (`b"3.5"` + 12 bytes `0x00`) before the encrypted
+  payload in `0x6699` frames and in data requests.
 
-## Hallazgos del protocolo 3.5 (resumen)
+## Protocol 3.5 findings (summary)
 
-### Negociacion de clave de sesion (`0x6699`)
-1. El cliente envia `0x000A` (hello) y recibe el nonce del servidor.
-2. El cliente envia `0x6699` con payload GCM cifrado:
+### Session-key negotiation (`0x6699`)
+1. The client sends `0x000A` (hello) and receives the server nonce.
+2. The client sends `0x6699` with GCM-encrypted payload:
    `ciphertext = encrypt_gcm(xor(local_nonce, remote_nonce), iv=local_nonce[:12])[12:28]`
-3. La clave de sesion resultante se usa para AES-CTR (estilo 3.3) en el resto
-   del trafico.
+3. The resulting session key is used for AES-CTR (3.3-style) for the rest of
+   the traffic.
 
-### Cabecera de version (version_header)
-En 3.5, el payload de los frames `0x6699` y de las peticiones de datos va
-precedido de `version_header = b"3.5" + 12*b"\x00"` (15 bytes) antes del GCM.
-Al decodificar se elimina si el payload empieza por `version_bytes`.
+### Version header (version_header)
+In 3.5, the payload of `0x6699` frames and data requests is preceded by
+`version_header = b"3.5" + 12*b"\x00"` (15 bytes) before GCM. When decoding, it
+is stripped if the payload starts with `version_bytes`.
 
-### retcode en 0x6699
-El payload de respuesta `0x6699` lleva 4 bytes de `retcode` al inicio que hay
-que descartar antes de desencriptar.
+### retcode in 0x6699
+The `0x6699` response payload starts with 4 bytes of `retcode` that must be
+discarded before decrypting.
 
-## Como aplicar el parche
+## How to apply the patch
 
-### A) Copiar el modulo (rapido, para usuarios)
-Sustituye tu `config/custom_components/localtuya/pytuya/__init__.py` por el
-archivo `custom_components/localtuya/pytuya/__init__.py` de este repo
-(haz backup del original primero).
+### A) Copy the module (quick, for users)
+Replace your `config/custom_components/localtuya/pytuya/__init__.py` with the
+`custom_components/localtuya/pytuya/__init__.py` file from this repo (make a
+backup of the original first).
 
-### B) Parcheo para contribuir (PR)
-Aplica `pytuya_3.5.patch` sobre la rama de `localtuya`:
+### B) Patch for contributing (PR)
+Apply `pytuya_3.5.patch` on top of the `localtuya` branch:
 ```bash
 cd custom_components/localtuya
 patch -p1 < pytuya_3.5.patch
 ```
 
-### Pasos adicionales obligatorios
-1. **config_flow.py**: anade `"3.5"` a las listas `vol.In([...])` (habia
-   `["3.1","3.2","3.3","3.4"]`; dejalo `["3.1","3.2","3.3","3.4","3.5"]`).
-2. **Seleccionar 3.5** para el dispositivo:
-   - Si la UI de localtuya ya muestra "3.5" tras el paso 1: reconfigura la
-     integracion y eligelo.
-   - Si no: edita `.storage/core.config_entries` y cambia
-     `"protocol_version": "3.3"` -> `"3.5"` para la entrada del dispositivo,
-     y reinicia HA. (Haz backup de `.storage` antes.)
-3. Reinicia Home Assistant.
+### Mandatory extra steps
+1. **config_flow.py**: add `"3.5"` to the `vol.In([...])` lists (they had
+   `["3.1","3.2","3.3","3.4"]`; change to `["3.1","3.2","3.3","3.4","3.5"]`).
+2. **Select 3.5** for the device:
+   - If the localtuya UI already shows "3.5" after step 1: reconfigure the
+     integration and pick it.
+   - Otherwise: edit `.storage/core.config_entries` and change
+     `"protocol_version": "3.3"` -> `"3.5"` for the device's entry, then
+     restart HA. (Back up `.storage` first.)
+3. Restart Home Assistant.
 
-## Ejemplo
+## Example
 
-`examples/sprinkler_3.5.py` conecta en local, lee el estado y conmuta las 8
-zonas (dp 1-6, 117, 118). Edita HOST/DEVID/KEY/VER con tus datos.
+`examples/sprinkler_3.5.py` connects locally, reads the state and toggles the 8
+zones (dp 1-6, 117, 118). Edit HOST/DEVID/KEY/VER with your data.
 
 ```bash
 python3 examples/sprinkler_3.5.py
 ```
 
-## Irrigador 8 zonas — mapeo de DP
+## 8-zone sprinkler — DP mapping
 
-| Zona | DP |
+| Zone | DP |
 |------|----|
 | 1..6 | 1..6 |
 | 7    | 117 |
 | 8    | 118 |
 
-(maestro de riego en dp 45, segun modelo).
+(irrigation master on dp 45, model-dependent).
 
-## Notas / advertencias
+## Notes / warnings
 
-- **No es flasheo.** Esto da control local conservando el firmware de fabrica.
-  Cloudcutter no flashea ESPHome/OpenBeken; solo extrae la `local_key`. Si tu
-  objetivo es eliminar la nube del todo, bloquea el dispositivo en el router
-  (ya controlas el trafico) y usalo en local con la clave que ya tienes.
-- El `local_key` se obtiene via Tuya IoT Cloud API (client_id/secret) o
-  cloudcutter. Este repo NO incluye claves reales.
-- Probado con un irrigador 8 zonas (3.5) y un cargador (3.4); sin regresion en
-  3.4 (CTR).
+- **This is not flashing.** It gives local control while keeping the stock
+  firmware. Cloudcutter does not flash ESPHome/OpenBeken; it only extracts the
+  `local_key`. If your goal is to remove the cloud entirely, block the device at
+  your router (you already control the traffic) and use it locally with the key
+  you already have.
+- The `local_key` is obtained via the Tuya IoT Cloud API (client_id/secret) or
+  cloudcutter. This repo does NOT include real keys.
+- Tested with an 8-zone sprinkler (3.5) and a car charger (3.4); no regression
+  on 3.4 (CTR).
 
-## Automatizacion de seguridad (opcional)
+## Safety automation (optional)
 
-`examples/ha_automation_riego_seguridad.yaml`: al arrancar HA, si algun riego
-esta encendido lo apaga (evita riego no deseado tras un reinicio). Ajusta los
-`entity_id` a tu instalacion y recarga automatizaciones.
+`examples/ha_automation_riego_seguridad.yaml`: on HA startup, if any irrigation
+switch is on, it turns it off (prevents unwanted watering after a restart).
+Adjust the `entity_id`s to your setup and reload automations.
