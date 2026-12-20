@@ -1,0 +1,68 @@
+# What has to hold before anything is merged.
+#
+# This repository ships the same change twice: a full pytuya/__init__.py for
+# users to drop in, and a patch for contributing it upstream. The checks below
+# exist because those two can drift apart silently, and because a protocol
+# patch that applies cleanly can still be wrong.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The release the README is written against. Pinned on purpose: a check
+  # against a moving upstream would fail a pull request for a reason outside
+  # that pull request.
+  LOCALTUYA_TAG: v5.2.3
+
+jobs:
+  check:
+    name: Patch applies, module matches, protocol works
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - run: pip install cryptography
+
+      - name: Fetch the localtuya release the patch targets
+        run: |
+          git clone --depth 1 --branch "$LOCALTUYA_TAG" \
+            https://github.com/rospogrigio/localtuya.git /tmp/localtuya
+
+      - name: The patch still applies
+        working-directory: /tmp/localtuya
+        run: git apply --check -v "$GITHUB_WORKSPACE/pytuya_3.5.patch"
+
+      # The check worth having. Section A of the README tells users to copy the
+      # module; section B tells contributors to apply the patch. If the two
+      # stop agreeing, those two sets of people run different code and nobody
+      # finds out until a device misbehaves for one of them.
+      - name: Applying the patch reproduces the module committed here
+        run: |
+          cd /tmp/localtuya
+          git apply "$GITHUB_WORKSPACE/pytuya_3.5.patch"
+          diff -u custom_components/localtuya/pytuya/__init__.py \
+            "$GITHUB_WORKSPACE/custom_components/localtuya/pytuya/__init__.py"
+
+      - name: The module is valid Python
+        run: python -m py_compile custom_components/localtuya/pytuya/__init__.py
+
+      # Applying cleanly only says the hunks line up. This exercises the 3.5
+      # path itself: the 0x6699 frame round trip and the three tampering cases
+      # GCM is there to reject.
+      - name: Protocol 3.5 checks
+        run: python tests/test_protocol_35.py custom_components/localtuya/pytuya/__init__.py
